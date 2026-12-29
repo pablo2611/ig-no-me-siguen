@@ -1,1 +1,107 @@
-<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Análisis local · IG</title><link rel="stylesheet" href="local.css"></head><body><header><div class="brand"><span class="logo">◎</span><div><strong>IG · No me siguen</strong><small>Herramienta de análisis local</small></div></div><span class="private">Tus archivos permanecen en este dispositivo</span></header><main><section class="intro"><div><h1>Conoce tus conexiones</h1><p>Compara la información que descargaste desde Instagram. El análisis se realiza en este equipo, sin iniciar sesión ni enviar solicitudes a Instagram.</p></div><aside><strong>Antes de comenzar</strong><p>En el Centro de cuentas, exporta «Seguidores y seguidos» en formato JSON y selecciona <b>todo el período</b>. Descomprime el ZIP y busca la carpeta <b>followers_and_following</b>.</p></aside></section><section class="workspace"><div class="section-head"><div><h2>Selecciona tus archivos</h2><p>Usa archivos de la misma exportación. Incluye todas las partes de seguidores.</p></div></div><div class="inputs"><label><span>Seguidores</span><small>Selecciona todos los archivos followers_*.json</small><input id="followers" type="file" accept=".json,application/json" multiple></label><label><span>Seguidos</span><small>Selecciona following.json o sus partes</small><input id="following" type="file" accept=".json,application/json" multiple></label></div><div class="actions"><button id="analyze">Analizar archivos</button><span id="status" role="status" aria-live="polite">Tus archivos se procesan solo aquí.</span></div></section><section class="results" id="results" hidden><div class="section-head"><div><h2>Tu resultado</h2><p id="summary"></p></div><button class="secondary" id="download">Descargar informe HTML</button></div><div class="metrics"><div><b id="followingCount">0</b><span>Sigues</span></div><div><b id="followersCount">0</b><span>Te siguen</span></div><div><b id="mutualCount">0</b><span>Mutuos</span></div><div><b id="differenceCount">0</b><span>No te siguen</span></div></div><p class="notice">Es una fotografía de la fecha de exportación, no una lista en tiempo real. Antes de tomar decisiones, verifica cada perfil en Instagram. Las fotos no suelen estar incluidas en estos archivos.</p><div class="list-head"><h3>No te siguen de vuelta</h3><input id="search" type="search" placeholder="Buscar usuario" aria-label="Buscar usuario"></div><div id="list" class="list"></div><p id="empty" hidden>No hay perfiles para mostrar.</p></section></main><footer>Procesamiento local · Sin contraseña · Sin solicitudes durante el análisis</footer><script src="local-core.js"></script><script src="local.js"></script></body></html>
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>No me siguen</title>
+<link rel="icon" href="icons/icon32.png">
+<link rel="stylesheet" href="theme.css">
+<link rel="stylesheet" href="local.css">
+</head>
+<body>
+<header>
+  <svg class="mark" width="34" height="34" viewBox="0 0 32 32" aria-hidden="true"><circle class="hollow" cx="21" cy="16" r="8.5"/><circle class="solid" cx="11.5" cy="16" r="9.5"/></svg>
+  <strong data-i18n="appTitle"></strong>
+  <button class="round" id="settingsBtn" type="button" data-label="settings" data-icon="gear"></button>
+</header>
+<main>
+  <section id="intro">
+    <h1 data-i18n="localH1"></h1>
+    <p class="lead" data-i18n="localLead"></p>
+    <div class="drop" id="drop">
+      <div id="dropIdle">
+        <span class="tile t-green" data-icon="file"></span>
+        <h2 data-i18n="drop"></h2><p data-i18n="dropOr"></p>
+        <button class="btn big primary" id="choose" type="button" data-i18n="choose"></button>
+      </div>
+      <div id="dropBusy" role="status" hidden><span class="spinner"></span><h2 data-i18n="loadingTitle"></h2><p id="busyName"></p></div>
+      <div class="state" id="failure" role="alert" hidden>
+        <span class="badge" data-icon="alert"></span><h2 id="failTitle"></h2><p id="failText"></p>
+        <div class="stack"><button class="btn big primary" id="retry" type="button" data-i18n="tryAgain"></button></div>
+      </div>
+      <input id="files" type="file" accept=".zip,.json,application/zip,application/json" multiple hidden>
+    </div>
+    <p class="group-title" data-i18n="howTitle"></p>
+    <ol class="group">
+      <li class="cell"><span class="tile">1</span><span class="body" data-i18n="how1"></span></li>
+      <li class="cell"><span class="tile">2</span><span class="body" data-i18n="how2"></span></li>
+      <li class="cell"><span class="tile">3</span><span class="body" data-i18n="how3"></span></li>
+    </ol>
+  </section>
+
+  <section id="results" hidden>
+    <button class="go-back" id="another" type="button"><span data-icon="back"></span><span data-i18n="another"></span></button>
+    <h1 id="resultTitle" tabindex="-1"></h1>
+    <p class="lead" id="resultMeta"></p>
+    <div class="split" id="split" aria-hidden="true"><i></i><i></i></div>
+    <p class="notice" id="notice"></p>
+    <div class="group photos" id="photosBox"><button class="cell" id="photosBtn" type="button"><span class="tile t-blue" data-icon="photo"></span><span class="body"><strong id="photosTitle"></strong><small id="photosText" role="status"></small></span></button></div>
+    <div class="sticky">
+      <div class="segments" role="tablist" id="tabs"></div>
+      <div class="tools">
+        <input class="search" id="search" type="search" autocomplete="off">
+        <select class="select" id="sort" data-label="sort"><option value="newest" data-i18n="sortNewest"></option><option value="oldest" data-i18n="sortOldest"></option><option value="name" data-i18n="sortName"></option></select>
+        <button class="btn" id="exportBtn" type="button"><span data-icon="share"></span><span data-i18n="export"></span></button>
+      </div>
+    </div>
+    <div class="group" id="rows"></div>
+    <button class="btn big more" id="moreBtn" type="button" data-i18n="showMore" hidden></button>
+    <p class="group-title" data-i18n="compareTitle"></p>
+    <div class="group" style="--inset:14px">
+      <label class="cell"><span class="body" data-i18n="hideKept"></span><input class="switch" type="checkbox" id="hideKept"></label>
+      <button class="cell" id="remember" type="button"><span class="body"><strong data-i18n="remember"></strong><small data-i18n="rememberText"></small></span></button>
+      <button class="cell red" id="forget" type="button"><span class="body"><strong data-i18n="forget"></strong></span></button>
+    </div>
+    <p class="foot" data-i18n="snapshotNote"></p>
+  </section>
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<dialog id="photoSheet" class="photo" aria-labelledby="photoName">
+  <div class="photo-big" id="photoBig"></div>
+  <h2 id="photoName"></h2>
+  <p class="sheet-text" id="photoNote" role="status"></p>
+  <div class="photo-actions"><button class="btn big" id="photoOpen" type="button" data-i18n="photoOpen"></button><button class="btn big primary" id="photoProfile" type="button" data-i18n="openProfile"></button></div>
+</dialog>
+
+<dialog id="askSheet" class="ask" aria-labelledby="askTitle">
+  <h2 id="askTitle"></h2><p class="sheet-text" id="askText"></p>
+  <div class="stack"><button class="btn big" id="askGo" type="button"></button><button class="btn big" type="button" data-close data-i18n="cancel"></button></div>
+</dialog>
+
+<dialog id="exportSheet" aria-labelledby="exportTitle">
+  <div class="sheet-head"><h2 id="exportTitle" data-i18n="exportTitle"></h2></div>
+  <p class="sheet-text" id="exportText"></p>
+  <div class="group">
+    <button class="cell" type="button" data-export="html"><span class="tile t-blue" data-icon="globe"></span><span class="body"><strong data-i18n="exportHtml"></strong><small data-i18n="exportHtmlLocal"></small></span></button>
+    <button class="cell" type="button" data-export="csv"><span class="tile t-green" data-icon="table"></span><span class="body"><strong>CSV</strong><small data-i18n="exportCsvText"></small></span></button>
+    <button class="cell" type="button" data-export="copy"><span class="tile" data-icon="copy"></span><span class="body"><strong data-i18n="copy"></strong><small data-i18n="copyText"></small></span></button>
+  </div>
+</dialog>
+
+<dialog id="settingsSheet" aria-labelledby="settingsTitle">
+  <div class="sheet-head"><h2 id="settingsTitle" data-i18n="settings"></h2><button class="btn" type="button" data-close data-i18n="doneBtn"></button></div>
+  <div class="group" style="--inset:14px">
+    <div class="cell"><strong class="body" data-i18n="language"></strong><div class="segments"><button type="button" data-set-lang="es">Español</button><button type="button" data-set-lang="en">English</button></div></div>
+    <div class="cell"><strong class="body" data-i18n="appearance"></strong><div class="segments"><button type="button" data-set-theme="auto" data-i18n="themeAuto"></button><button type="button" data-set-theme="light" data-i18n="themeLight"></button><button type="button" data-set-theme="dark" data-i18n="themeDark"></button></div></div>
+  </div>
+</dialog>
+
+<script src="i18n.js"></script>
+<script src="zip.js"></script>
+<script src="local-core.js"></script>
+<script src="report.js"></script>
+<script src="local.js"></script>
+</body>
+</html>

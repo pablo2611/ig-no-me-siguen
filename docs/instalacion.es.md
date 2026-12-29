@@ -14,7 +14,7 @@
 2. Activa **Modo de desarrollador**.
 3. Pulsa **Cargar descomprimida**.
 4. Selecciona la carpeta que contiene `manifest.json`.
-5. Comprueba que aparece **IG - Quién no me sigue**. Puedes fijarla desde el menú de extensiones para encontrarla fácilmente.
+5. Comprueba que aparece **IG · No me siguen**. Puedes fijarla desde el menú de extensiones para encontrarla fácilmente.
 
 ## 3. Cargar en Google Chrome
 
@@ -26,9 +26,9 @@
 ## 4. Analizar la cuenta en vivo
 
 1. Abre Instagram en el mismo perfil del navegador e inicia sesión normalmente.
-2. Abre la extensión y pulsa **Analizar cuenta**.
-3. Observa el estado y espera los resultados. Puedes detener el proceso con **Parar**; si hay progreso guardado, aparecerá la opción de continuar.
-4. Usa **Exportar HTML** o **Exportar TXT** cuando haya resultados confirmados.
+2. Abre la extensión y pulsa **Analizar en vivo**.
+3. Observa el progreso y espera los resultados. Puedes detener el proceso con **Detener**; si hay progreso guardado, aparecerá **Continuar**. Toca una cuenta para ver su perfil, conservarla o dejar de seguirla.
+4. Marca con la estrella las cuentas que quieras conservar y usa **Exportar** para guardar la lista en HTML, CSV o TXT.
 
 El análisis en vivo utiliza interfaces no oficiales, puede fallar o ser limitado y no se ha verificado de extremo a extremo en esta versión. Si aparece una verificación o límite, respétalo y revisa Instagram. No hay una frecuencia que garantice evitar restricciones.
 
@@ -36,10 +36,9 @@ El análisis en vivo utiliza interfaces no oficiales, puede fallar o ser limitad
 
 1. En Instagram abre **Centro de cuentas → Tu información y permisos → Exportar tu información**. Los nombres pueden variar.
 2. Solicita **Seguidores y seguidos**, para todo el período, en formato **JSON**, y descarga el archivo cuando Instagram lo tenga listo.
-3. Descomprime el ZIP. Localiza los archivos de seguidores y seguidos, normalmente dentro de `connections/followers_and_following/`.
-4. Abre la extensión y pulsa **Analizar exportación local**.
-5. Selecciona todos los archivos `followers_*.json` en Seguidores y `following.json` o todas sus partes en Seguidos, de la misma exportación.
-6. Pulsa **Analizar archivos** y, si lo deseas, **Descargar informe HTML**.
+3. Abre la extensión y pulsa **Usar mi exportación**.
+4. Arrastra el ZIP a la página, sin descomprimirlo. Si ya lo descomprimiste, elige a la vez todos los `followers_*.json` y `following.json`, normalmente en `connections/followers_and_following/`.
+5. Para saber quién deja de seguirte, pulsa **Guardar para comparar** y repite el proceso más adelante con una exportación nueva.
 
 La extensión no puede detectar con certeza partes faltantes ni un intervalo incompleto. El resultado representa la fecha de la exportación.
 

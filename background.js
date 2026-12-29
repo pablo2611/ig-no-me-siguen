@@ -1,8 +1,6 @@
-// background.js
-// v2.6 - Exacto sin descargar seguidores.
-// Lee solo las cuentas que seguís y verifica reciprocidad por cuenta cuando el endpoint por tandas no sirve.
-// Muestra y exporta únicamente usuarios confirmados como: "yo lo sigo, esa cuenta no me sigue".
-// Exporta TXT y HTML clickeable para revisión manual.
+// Service worker: análisis en vivo, dejar de seguir con pausas y exportación.
+// Lee solo las cuentas seguidas y comprueba la reciprocidad de cada una; no descarga seguidores.
+importScripts("report.js");
 
 const IG_APP_ID = "936619743392459";
 const BASE = "https://www.instagram.com";
@@ -15,6 +13,8 @@ const SINGLE_LONG_PAUSE_EVERY = 90;
 const SINGLE_LONG_PAUSE = [9000, 17000];
 const RATE_LIMIT_COOLDOWN = [60000, 120000];
 const DEFAULT_RETRIES = 2;
+const RETRY_DELAY = [2000, 6000];
+const REQUEST_TIMEOUT = 30000;
 const STATE_KEY = "ig_analysis_state_v26";
 const PENDING_EXPORT_KEY = "ig_pending_export_v26";
 const ANALYSIS_CHECKPOINT_KEY = "ig_analysis_checkpoint_v29";
@@ -27,7 +27,9 @@ const UNFOLLOW_WINDOW_LIMIT = 12;
 const UNFOLLOW_RECOMMENDED_LIMIT = 5;
 const UNFOLLOW_DELAY = [6 * 60 * 1000, 12 * 60 * 1000];
 const SAFETY_LOCK_MS = 48 * 60 * 60 * 1000;
-const CONTACT_EMAIL = "soporte@example.invalid";
+const KEEP_KEY = "ig_keep_v1";
+const PHOTO_KEY = "ig_photos_hd_v1";
+const PHOTO_GAP = [1500, 2500];
 
 let activeRun = null;
 let activeCookieStoreId = null;
@@ -40,6 +42,13 @@ class CancelledError extends Error {
     this.name = "CancelledError";
   }
 }
+
+// Error con un código estable: la interfaz elige el texto y la acción según el código.
+function fail(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+const errorCode = (err) => err?.guard || err?.code || "unknown";
 
 function now() {
   return Date.now();
@@ -56,6 +65,7 @@ function emptyState(message = "Listo.") {
     counts: null,
     result: null,
     error: null,
+    errorCode: null,
     startedAt: null,
     updatedAt: now(),
   };
@@ -107,7 +117,7 @@ function notify(title, message) {
   if (!chrome.notifications) return;
   try {
     chrome.notifications.create(
-      { type: "basic", iconUrl: "icon128.png", title, message, priority: 0 },
+      { type: "basic", iconUrl: "icons/icon128.png", title, message, priority: 0 },
       () => void chrome.runtime.lastError
     );
   } catch (_) {}
@@ -197,6 +207,7 @@ async function stateWithSafety(state) {
     safety: lock
       ? { locked: true, lockedUntil: lock.until, reason: lock.reason, guard: lock.guard }
       : { locked: false },
+    quota: getUnfollowQuota(await readUnfollowLog()),
   };
 }
 
@@ -258,7 +269,7 @@ async function getCookie(name) {
     const cookie = await chrome.cookies.get({ url: BASE, name, storeId: getActiveStoreId() });
     return cookie ? cookie.value : null;
   } catch (_) {
-    throw new Error("No se pudieron leer las cookies de instagram.com.");
+    throw fail("session", "No se pudieron leer las cookies de instagram.com.");
   }
 }
 
@@ -266,7 +277,7 @@ async function getAuthHeaders(extra = {}) {
   const csrftoken = await getCookie("csrftoken");
   const sessionid = await getCookie("sessionid");
   if (!csrftoken || !sessionid) {
-    throw new Error("No hay sesión activa. Abrí instagram.com, iniciá sesión y reintentá.");
+    throw fail("session", "No hay sesión activa. Abre instagram.com, inicia sesión y vuelve a intentarlo.");
   }
   return {
     "x-ig-app-id": IG_APP_ID,
@@ -279,7 +290,7 @@ async function getAuthHeaders(extra = {}) {
 
 async function getOwnUserId() {
   const dsUserId = await getCookie("ds_user_id");
-  if (!dsUserId) throw new Error("No se pudo identificar la cuenta activa.");
+  if (!dsUserId) throw fail("session", "No se pudo identificar la cuenta activa.");
   return String(dsUserId);
 }
 
@@ -314,14 +325,14 @@ function detectInstagramGuard(status, payload) {
     return {
       type: "challenge",
       retryable: false,
-      message: "Instagram pidió una verificación. La extensión se detuvo; completá la verificación manualmente en Instagram.",
+      message: "Instagram pidió una verificación. La extensión se detuvo; completa la verificación manualmente en Instagram.",
     };
   }
   if (text.includes("login_required") || text.includes("require_login") || status === 401) {
     return {
       type: "login_required",
       retryable: false,
-      message: "Instagram pidió iniciar sesión de nuevo. Recargá Instagram, verificá la sesión y reintentá.",
+      message: "Instagram pidió iniciar sesión de nuevo. Recarga Instagram, comprueba la sesión y vuelve a intentarlo.",
     };
   }
   if (
@@ -362,25 +373,30 @@ async function readResponsePayload(res) {
 async function requestJsonWithRetry(url, options, run, retries = DEFAULT_RETRIES) {
   for (let attempt = 0; attempt <= retries; attempt++) {
     throwIfCancelled(run);
-    let res;
+    let res, payload;
     try {
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT);
       res = await fetch(url, {
         credentials: "include",
-        signal: run?.controller?.signal,
+        signal: run?.controller ? AbortSignal.any([run.controller.signal, timeout]) : timeout,
         ...options,
       });
+      payload = await readResponsePayload(res);
     } catch (err) {
       if (run?.cancelled || err?.name === "AbortError") throw new CancelledError();
-      throw new Error("No se pudo conectar a Instagram.");
+      // Un corte breve de red no debe tirar un análisis largo.
+      if (attempt < retries) { await sleep(RETRY_DELAY[attempt] || 6000, run); continue; }
+      throw err?.name === "TimeoutError"
+        ? fail("timeout", "Instagram tardó demasiado en responder.")
+        : fail("network", "No se pudo conectar a Instagram.");
     }
 
     throwIfCancelled(run);
-    const payload = await readResponsePayload(res);
     const guard = detectInstagramGuard(res.status, payload);
     const apiFailure = payload && typeof payload === "object" && (payload.status === "fail" || payload.status === "error");
     if (res.ok && !guard && !apiFailure) {
       if (payload && typeof payload === "object") return payload;
-      throw new Error("Instagram devolvió una respuesta inesperada. Inicia sesión y vuelve a intentarlo.");
+      throw fail("incomplete", "Instagram devolvió una respuesta inesperada. Inicia sesión y vuelve a intentarlo.");
     }
 
     if (guard) {
@@ -393,19 +409,24 @@ async function requestJsonWithRetry(url, options, run, retries = DEFAULT_RETRIES
           status: "error",
           phase: "safety_lock",
           error: guard.message,
-          message: "Pausa de seguridad activa. Automatico bloqueado 48h.",
+          errorCode: guard.type,
+          message: "Pausa de seguridad activa..",
           unfollow: { ...(previous.unfollow || {}), running: false, safetyStopped: true, updatedAt: now() },
         });
       }
     }
 
+    // Fallo temporal del servidor. Los avisos de límite o verificación nunca se reintentan.
+    if (!guard && res.status >= 500 && attempt < retries) { await sleep(RETRY_DELAY[attempt] || 6000, run); continue; }
+
     const endpoint = (() => { try { return new URL(url).pathname.replace(/\/\d+\//g, "/[id]/"); } catch (_) { return "consulta"; } })();
     const err = new Error((apiFailure && !guard ? "Instagram rechazó la solicitud." : statusMessage(res.status, payload)) + ` (${res.status}, ${endpoint})`);
     err.status = res.status;
     err.guard = guard?.type || null;
+    if (res.status >= 500) err.code = "server";
     throw err;
   }
-  throw new Error("Instagram mantuvo el límite. Detenido por seguridad; reintentá más tarde.");
+  throw new Error("Instagram mantuvo el límite. Detenido por seguridad; vuelve a intentarlo más tarde.");
 }
 
 function fetchJsonWithRetry(url, headers, run, retries = DEFAULT_RETRIES) {
@@ -491,13 +512,13 @@ async function requestTextWithRetry(url, options, run, retries = 1) {
     try {
       res = await fetch(url, {
         credentials: "include",
-        signal: run?.controller?.signal,
+        signal: run?.controller ? AbortSignal.any([run.controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT)]) : AbortSignal.timeout(REQUEST_TIMEOUT),
         ...options,
       });
     } catch (err) {
       if (run?.cancelled || err?.name === "AbortError") throw new CancelledError();
       if (attempt < retries) continue;
-      throw new Error("No se pudo conectar a Instagram.");
+      throw fail("network", "No se pudo conectar a Instagram.");
     }
     const text = await res.text().catch(() => "");
     if (res.ok) return text;
@@ -716,11 +737,11 @@ async function fetchAllRelations(userId, kind, headers, run, onProgress, options
       maxId ? `&max_id=${encodeURIComponent(maxId)}` : ""
     }`;
     const data = await fetchJsonWithRetry(url, headers, run);
-    if (!Array.isArray(data.users)) throw new Error("Instagram devolvió una lista incompleta o cambió su respuesta. El análisis se pausó sin dar resultados por completos.");
+    if (!Array.isArray(data.users)) throw fail("incomplete", "Instagram devolvió una lista incompleta o cambió su respuesta. El análisis se pausó sin dar resultados por completos.");
     const users = data.users;
     const nextCursor = data.next_max_id ? String(data.next_max_id) : "";
     if ((nextCursor && (!users.length || seenCursors.has(nextCursor))) || (data.more_available === true && !nextCursor)) {
-      throw new Error("Instagram devolvió una paginación incompleta. El análisis se pausó; vuelve a intentarlo más tarde.");
+      throw fail("incomplete", "Instagram devolvió una paginación incompleta. El análisis se pausó; vuelve a intentarlo más tarde.");
     }
     if (nextCursor) seenCursors.add(nextCursor);
     results = uniqueUsers(results.concat(users.map(compactUser)));
@@ -1134,7 +1155,7 @@ async function detectAccountJob(run, options = {}) {
   try {
     const safetyLock = await readSafetyLock(run.cookieStoreId);
     // A manually requested pause applies to automatic unfollow, not read-only analysis.
-    if (safetyLock && safetyLock.guard !== "manual") throw new Error((safetyLock.reason || "Pausa de seguridad activa.") + " Hasta " + new Date(safetyLock.until).toLocaleString() + ".");
+    if (safetyLock && safetyLock.guard !== "manual") throw fail("locked", (safetyLock.reason || "Pausa de seguridad activa.") + " Hasta " + new Date(safetyLock.until).toLocaleString() + ".");
     await chrome.storage.session.remove(PENDING_EXPORT_KEY);
     await clearAnalysisCheckpoint();
     await writeState({ ...emptyState("Detectando cuenta..."), status: "detecting", phase: "identifying", startedAt: now() });
@@ -1154,7 +1175,7 @@ async function detectAccountJob(run, options = {}) {
       throwIfCancelled(run);
       await runAnalysisJob(run);
     } else {
-      notify("Cuenta detectada", `${label}. Confirmá en la extensión para analizar.`);
+      notify("Cuenta detectada", `${label}. Confirma en la extensión para analizar.`);
     }
   } catch (err) {
     if (err instanceof CancelledError) {
@@ -1162,8 +1183,8 @@ async function detectAccountJob(run, options = {}) {
       return;
     }
     const message = err?.message || "Proceso pausado.";
-    await patchState({ status: "error", phase: "error", error: message, message });
-    notify("Proceso pausado", `Reportar: ${CONTACT_EMAIL}`);
+    await patchState({ status: "error", phase: "error", error: message, errorCode: errorCode(err), message });
+    notify("Proceso pausado", message);
   } finally {
     if (activeRun === run) activeRun = null;
     if (activeCookieStoreId === run.cookieStoreId) activeCookieStoreId = null;
@@ -1176,7 +1197,7 @@ async function runAnalysisJob(run, options = {}) {
     await chrome.storage.session.remove(PENDING_EXPORT_KEY);
     const safetyLock = await readSafetyLock(run.cookieStoreId);
     // A manually requested pause applies to automatic unfollow, not read-only analysis.
-    if (safetyLock && safetyLock.guard !== "manual") throw new Error((safetyLock.reason || "Pausa de seguridad activa.") + " Hasta " + new Date(safetyLock.until).toLocaleString() + ".");
+    if (safetyLock && safetyLock.guard !== "manual") throw fail("locked", (safetyLock.reason || "Pausa de seguridad activa.") + " Hasta " + new Date(safetyLock.until).toLocaleString() + ".");
     if (!options.resume) await clearAnalysisCheckpoint();
     const previous = await readState();
     const checkpoint = options.resume ? await readAnalysisCheckpoint() : null;
@@ -1189,14 +1210,14 @@ async function runAnalysisJob(run, options = {}) {
 
     const userId = String(account.id);
     const activeUserId = await getOwnUserId();
-    if (activeUserId !== userId) throw new Error("La cuenta activa cambió. Detecta y confirma la cuenta nuevamente antes de continuar.");
+    if (activeUserId !== userId) throw fail("account_changed", "La cuenta activa cambió. Detecta y confirma la cuenta nuevamente antes de continuar.");
     const accountName = account.username ? '@' + account.username : 'ID ' + account.id;
     const headers = await getAuthHeaders();
 
     let following = Array.isArray(checkpoint?.following) ? checkpoint.following : [];
     if (!checkpoint || checkpoint.stage === "following") {
       await writeState({
-        ...emptyState(options.resume ? "Continuando analisis..." : "Analizando..."),
+        ...emptyState(options.resume ? "Continuando análisis..." : "Analizando..."),
         status: "running",
         phase: "following",
         account,
@@ -1207,7 +1228,7 @@ async function runAnalysisJob(run, options = {}) {
         message: options.resume ? "Continuando lectura de seguidos..." : "Leyendo solo las cuentas que sigues...",
       });
 
-      notify(options.resume ? "Analisis reanudado" : "Analisis iniciado", accountName + ". Exacto sin descargar seguidores; resultados en vivo.");
+      notify(options.resume ? "Análisis reanudado" : "Análisis iniciado", accountName + ". Exacto sin descargar seguidores; resultados en vivo.");
 
       if (!(checkpoint && checkpoint.stage === "following" && checkpoint.hasMore === false)) following = await fetchAllRelations(userId, "following", headers, run, async (p) => {
         const total = account.followingCount;
@@ -1238,9 +1259,11 @@ async function runAnalysisJob(run, options = {}) {
         initialPage: checkpoint?.page || 0,
       });
     } else {
-      notify("Analisis reanudado", accountName + ". Continuando desde el ultimo punto guardado.");
+      notify("Análisis reanudado", accountName + ". Continuando desde el último punto guardado.");
       await patchState({
         status: "running",
+        error: null,
+        errorCode: null,
         phase: checkpoint.stage === "checking_single" ? "checking_single" : "checking",
         resumeAvailable: true,
         account,
@@ -1255,7 +1278,7 @@ async function runAnalysisJob(run, options = {}) {
         result: makeResult({
           notFollowingBack: checkpoint.notFollowingBack || [],
           method: checkpoint.stage,
-          note: "Analisis reanudado desde el punto guardado.",
+          note: "Análisis reanudado desde el punto guardado.",
           checked: checkpoint.checked || 0,
           unresolved: checkpoint.unresolved || 0,
         }),
@@ -1263,7 +1286,7 @@ async function runAnalysisJob(run, options = {}) {
       });
     }
 
-    if (!following.length && Number(account.followingCount) > 0) throw new Error("Instagram devolvió una lista vacía aunque la cuenta informa seguidos. El análisis se pausó para evitar un resultado incorrecto.");
+    if (!following.length && Number(account.followingCount) > 0) throw fail("incomplete", "Instagram devolvió una lista vacía aunque la cuenta informa seguidos. El análisis se pausó para evitar un resultado incorrecto.");
     account = { ...account, followingCount: following.length };
     if (!checkpoint || checkpoint.stage === "following") {
       await writeAnalysisCheckpoint({ stage: "checking_hybrid", account, following, checked: 0, notFollowingBack: [], unknown: [] });
@@ -1275,7 +1298,7 @@ async function runAnalysisJob(run, options = {}) {
         counts: { following: following.length, followers: account.followerCount, notFollowingBack: 0, checked: 0 },
         progress: { phase: "checking", page: 0, count: 0, total: following.length },
         result: makeResult({ notFollowingBack: [], method: "following_loaded", note: "Seguidos cargados. Comienza verificacion." }),
-        message: "Verificando quien no te sigue; apareceran en vivo con URL oficial...",
+        message: "Verificando quién no te sigue...",
       });
     }
 
@@ -1297,9 +1320,9 @@ async function runAnalysisJob(run, options = {}) {
     }
 
     const doneMessage = result.notFollowingBack.length
-      ? "Listo: " + result.notFollowingBack.length + " no te siguen, con URLs oficiales."
+      ? "Listo: " + result.notFollowingBack.length + " no te siguen."
       : result.unresolved
-        ? "Listo: 0 confirmados. Instagram dejo " + result.unresolved + " sin dato."
+        ? "Listo: 0 confirmados. Instagram dejó " + result.unresolved + " sin dato."
         : "Listo: 0 no te siguen confirmados.";
 
     await writeState({
@@ -1321,7 +1344,7 @@ async function runAnalysisJob(run, options = {}) {
     });
     await clearAnalysisCheckpoint();
 
-    notify("Analisis finalizado", doneMessage);
+    notify("Análisis finalizado", doneMessage);
   } catch (err) {
     if (err instanceof CancelledError || err?.name === "AbortError") {
       const previous = await readState();
@@ -1332,10 +1355,11 @@ async function runAnalysisJob(run, options = {}) {
         status: "cancelled",
         phase: "cancelled",
         resumeAvailable: Boolean(checkpoint),
-        message: hasResult ? "Analisis detenido. Puedes continuar o exportar confirmados." : "Analisis detenido. Puedes continuar desde el punto guardado.",
+        message: hasResult ? "Análisis detenido. Puedes continuar o exportar confirmados." : "Análisis detenido. Puedes continuar desde el punto guardado.",
         error: null,
+        errorCode: null,
       });
-      notify("Analisis detenido", checkpoint ? "Puedes continuar desde la extension." : "No habia checkpoint disponible.");
+      notify("Análisis detenido", checkpoint ? "Puedes continuar desde la extension." : "No había progreso guardado.");
       return;
     }
 
@@ -1349,9 +1373,10 @@ async function runAnalysisJob(run, options = {}) {
       phase: "error",
       resumeAvailable: Boolean(checkpoint),
       error: message,
-      message: message,
+      errorCode: errorCode(err),
+      message,
     });
-    notify("Proceso pausado", hasResult ? "Confirmados disponibles. Reportar: " + CONTACT_EMAIL : "Reportar: " + CONTACT_EMAIL);
+    notify("Proceso pausado", hasResult ? message + " Los confirmados siguen disponibles." : message);
   } finally {
     if (activeRun === run) activeRun = null;
     if (activeCookieStoreId === run.cookieStoreId) activeCookieStoreId = null;
@@ -1365,151 +1390,28 @@ function sanitizeFilePart(value) {
     .slice(0, 60) || "cuenta";
 }
 
-function buildTxt(state) {
-  const account = state.account || {};
-  const counts = state.counts || {};
-  const result = state.result || {};
-  const confirmed = Array.isArray(result.notFollowingBack) ? result.notFollowingBack : [];
-  const accountLabel = account.username ? `@${account.username}` : `ID ${account.id || "desconocido"}`;
-  const lines = [
-    "IG - Cuentas que sigo y no me siguen de vuelta",
-    `Cuenta analizada: ${accountLabel}`,
-    account.fullName ? `Nombre: ${account.fullName}` : null,
-    account.id ? `ID: ${account.id}` : null,
-    `Fecha de exportación: ${new Date().toISOString()}`,
-    `Estado del análisis: ${state.status || "desconocido"}`,
-    "",
-        `Sigues: ${counts.following ?? account.followingCount ?? "no disponible"}`,
-        `Seguidores informados por perfil: ${counts.followers ?? account.followerCount ?? "no disponible"}`,
-        `Cuentas revisadas: ${counts.checked ?? result.checked ?? "no disponible"}`,
-    `Confirmados que no te siguen: ${confirmed.length}`,
-    result.unresolved ? `Sin dato devuelto por Instagram: ${result.unresolved}` : null,
-    "",
-    "CONFIRMADOS — YO LOS SIGO, ELLOS NO ME SIGUEN:",
-  ].filter((line) => line !== null);
-
-  if (!confirmed.length) {
-    lines.push("No hay confirmados en este análisis.");
-  } else {
-    for (const u of confirmed) {
-      const username = String(u.username || "usuario_sin_username").replace(/^@+/, "");
-      const url = u.profileUrl || profileUrlForUsername(username);
-      lines.push(`@${username} - ${url}`);
-    }
-  }
-  return `${lines.join("\n")}\n`;
-}
-
-function escapeHtml(value) {
-  return String(value ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function getConfirmedUsers(state) {
-  const result = state?.result || {};
-  const confirmed = Array.isArray(result.notFollowingBack) ? result.notFollowingBack : [];
-  return withProfileUrls(confirmed)
-    .map((u) => ({
-      ...u,
-      username: String(u.username || "usuario_sin_username").replace(/^@+/, ""),
-      fullName: u.fullName || "",
-    }))
-    .sort((a, b) => a.username.localeCompare(b.username, "es", { sensitivity: "base" }));
-}
-
-function buildHtml(state) {
-  const account = state.account || {};
-  const counts = state.counts || {};
-  const result = state.result || {};
-  const confirmed = getConfirmedUsers(state);
-  const accountLabel = account.username ? `@${account.username}` : `ID ${account.id || "desconocido"}`;
-  const exportedAt = new Date().toLocaleString("es-ES");
-  const rows = confirmed.map((u, index) => {
-    const username = escapeHtml(u.username);
-    const fullName = escapeHtml(u.fullName || "");
-    const url = escapeHtml(profileUrlForUsername(u.username));
-    const imageValue = String(u.profilePicData || u.profilePic || "");
-    const pic = escapeHtml(/^(data:image\/(?:png|jpeg|webp|gif);base64,|https:\/\/)/i.test(imageValue) ? imageValue : "");
-    const avatar = pic
-      ? `<img class="avatar" src="${pic}" alt="@${username}" loading="lazy" referrerpolicy="no-referrer">`
-      : `<div class="num" aria-hidden="true">${escapeHtml(u.username.slice(0, 1).toUpperCase())}</div>`;
-    return `<article class="card" data-user="${username.toLowerCase()} ${fullName.toLowerCase()}">
-      ${avatar}
-      <div class="content">
-        <a class="user" href="${url}" target="_blank" rel="noopener noreferrer">@${username}</a>
-        <a class="url" href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>
-        ${fullName ? `<div class="name">${fullName}</div>` : ""}
-      </div>
-    </article>`;
-  }).join("\n");
-
-  return `<!doctype html>
-<html lang="es">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>IG - No me siguen confirmados</title>
-<style>
-  :root{--bg:#0b1117;--panel:#101822;--card:#152030;--border:#263447;--text:#eef5ff;--muted:#91a4b8;--accent:#38bdf8;--ok:#22c55e;--url:#93c5fd;}
-  *{box-sizing:border-box} body{margin:0;background:radial-gradient(circle at 20% 0%,rgba(56,189,248,.14),transparent 32%),var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,sans-serif;}
-  .wrap{max-width:1040px;margin:0 auto;padding:24px 16px 40px}.head{position:sticky;top:0;z-index:2;background:rgba(11,17,23,.92);backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.08);border-radius:18px;padding:16px;margin-bottom:14px;box-shadow:0 12px 30px rgba(0,0,0,.22)}
-  h1{font-size:22px;margin:0 0 6px}.sub{color:var(--muted);font-size:13px;line-height:1.45}.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin:14px 0}.stat{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:10px}.stat b{display:block;font-size:18px}.stat span{font-size:11px;color:var(--muted)}
-  .tools{display:flex;gap:10px;align-items:center}input{width:100%;padding:12px 14px;border-radius:12px;border:1px solid var(--border);background:#08111a;color:var(--text);font-size:14px;outline:none}input:focus{border-color:var(--accent)}button{border:1px solid var(--border);background:var(--card);color:var(--text);border-radius:12px;padding:12px 14px;font-weight:800;cursor:pointer;white-space:nowrap}button:hover{border-color:var(--accent)}
-  .list{display:grid;gap:8px}.card[hidden]{display:none}.card{display:flex;gap:12px;align-items:flex-start;background:linear-gradient(180deg,rgba(21,32,48,.98),rgba(16,24,34,.98));border:1px solid var(--border);border-radius:15px;padding:12px}.num,.avatar{width:38px;height:38px;border-radius:50%;background:#1c2938;color:#7dd3fc;display:grid;place-items:center;font-size:12px;font-weight:900;flex:0 0 auto;object-fit:cover}.content{min-width:0}.user{display:block;color:var(--text);font-weight:900;text-decoration:none;font-size:15px}.user:hover{color:#7dd3fc}.url{display:block;margin-top:3px;color:var(--url);text-decoration:none;overflow-wrap:anywhere;font-size:13px;font-weight:700}.url:hover{text-decoration:underline;color:#bfdbfe}.name{color:var(--muted);font-size:12px;margin-top:4px}.empty{padding:26px;text-align:center;color:var(--muted);border:1px dashed var(--border);border-radius:16px}.foot{margin-top:18px;color:var(--muted);font-size:12px;line-height:1.45}
-  .head{position:static;background:var(--panel);box-shadow:none;border-radius:16px;padding:24px}
-  h1{font-size:28px;letter-spacing:-.03em}.sub{font-size:14px}.stats{margin:22px 0}.stat{padding:14px}.stat b{font-size:22px}.stat span{font-size:12px}.list{grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.card{background:var(--panel);padding:16px;align-items:center}.avatar,.num{width:52px;height:52px}.name{font-size:13px}.notice{color:var(--muted);font-size:13px;line-height:1.5;margin:0 0 16px}.notice strong{color:var(--text)}input:focus-visible,button:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}.result-count{font-size:13px;color:var(--muted);margin:16px 0 10px}
-  @media(max-width:640px){.list{grid-template-columns:1fr}.head{padding:18px}h1{font-size:24px}.stats{grid-template-columns:repeat(2,minmax(0,1fr))}.tools{flex-direction:column;align-items:stretch}.wrap{padding:12px}.head{border-radius:14px}}
-</style>
-</head>
-<body>
-  <main class="wrap">
-    <section class="head">
-      <h1>No te siguen</h1>
-      <div class="sub"><b>${escapeHtml(accountLabel)}</b> &middot; ${escapeHtml(exportedAt)} &middot; Confirmados</div>
-      <div class="stats">
-        <div class="stat"><b>${escapeHtml(counts.following ?? account.followingCount ?? "&mdash;")}</b><span>Sigues</span></div>
-        <div class="stat"><b>${escapeHtml(counts.followers ?? account.followerCount ?? "&mdash;")}</b><span>Seguidores informados</span></div>
-        <div class="stat"><b>${escapeHtml(counts.checked ?? result.checked ?? "&mdash;")}</b><span>Revisados</span></div>
-        <div class="stat"><b>${confirmed.length}</b><span>No te siguen</span></div>
-      </div>
-      <p class="notice">${state.status === "done" ? "Análisis finalizado." : "Análisis incompleto: se muestran solo los resultados confirmados hasta ahora."} ${result.unresolved ? `Instagram no devolvió datos para <strong>${escapeHtml(result.unresolved)}</strong> cuentas; no aparecen como confirmadas.` : "Los resultados reflejan el momento del análisis."} Las fotos externas pueden dejar de estar disponibles.</p>
-      <div class="tools">
-        <input id="q" type="search" aria-label="Buscar usuario o nombre" placeholder="Buscar usuario o nombre..." autocomplete="off">
-        <button id="copy">Copiar URLs</button>
-      </div>
-    </section>
-    <div class="result-count" id="resultCount" aria-live="polite">${confirmed.length} perfiles confirmados</div>
-    <section class="list" id="list">
-      ${rows || `<div class="empty">No hay usuarios confirmados en esta exportación.</div>`}
-    </section>
-    <div class="foot">Contacto: ${CONTACT_EMAIL}</div>
-  </main>
-<script>
-  const q = document.getElementById('q');
-  const cards = [...document.querySelectorAll('.card')];
-  const urls = [...document.querySelectorAll('.url')].map(a => a.href);
-  q?.addEventListener('input', () => {
-    const term = q.value.trim().toLowerCase();
-    let visible = 0;
-    for (const card of cards) { const match = !term || card.dataset.user.includes(term); card.hidden = !match; if (match) visible++; }
-    document.getElementById('resultCount').textContent = visible + ' perfiles visibles';
+async function buildReport(state, format, lang) {
+  const { account = {}, counts = {}, result = {} } = state;
+  const kept = new Set((await chrome.storage.local.get(KEEP_KEY))[KEEP_KEY] || []);
+  const users = (result.notFollowingBack || []).map((user) => {
+    const username = String(user.username || "").replace(/^@+/, "");
+    return {
+      username,
+      fullName: user.fullName || "",
+      photo: user.profilePicData || user.profilePic || "",
+      kept: kept.has(username.toLowerCase()),
+      unfollowed: Boolean(user.unfollowedAt),
+    };
+  }).filter((user) => user.username);
+  return Report.build(format, {
+    lang,
+    account: account?.username ? `@${account.username}` : "",
+    following: counts?.following ?? account?.followingCount,
+    followers: counts?.followers ?? account?.followerCount,
+    unresolved: result.unresolved || 0,
+    partial: state.status !== "done",
+    users,
   });
-  document.getElementById('copy')?.addEventListener('click', async () => {
-    try {
-      await navigator.clipboard.writeText(urls.join('\\n'));
-      document.getElementById('copy').textContent = 'Copiado';
-      setTimeout(() => document.getElementById('copy').textContent = 'Copiar URLs', 1200);
-    } catch (_) {
-      alert(urls.join('\\n'));
-    }
-  });
-</script>
-</body>
-</html>`;
 }
 
 function downloadAsync(options) {
@@ -1585,7 +1487,7 @@ function getUnfollowQuota(entries, at = now()) {
   return {
     windowCount,
     windowLimit: UNFOLLOW_WINDOW_LIMIT,
-    windowHours: 3,
+    windowHours: 24,
     resetAt,
     remainingWindow: Math.max(0, UNFOLLOW_WINDOW_LIMIT - windowCount),
   };
@@ -1625,7 +1527,7 @@ async function unfollowUser(user, headers, run) {
   if (!id) throw new Error("Ese usuario no tiene ID interno para dejar de seguir.");
   const csrftoken = await getCookie("csrftoken");
   const url = `${BASE}/api/v1/friendships/destroy/${encodeURIComponent(id)}/`;
-  await postFormJsonWithRetry(url, headers, { _csrftoken: csrftoken || "" }, run, 1);
+  await postFormJsonWithRetry(url, headers, { _csrftoken: csrftoken || "" }, run, 0);
 }
 
 async function finishUnfollowJob(job, storeId) {
@@ -1652,6 +1554,10 @@ async function processUnfollowJobStep(storeId = getActiveStoreId()) {
     const safetyLock = await readSafetyLock(storeId);
     if (safetyLock) {
       await clearUnfollowJob(storeId);
+      const current = await readState();
+      if (current.status === "unfollowing") {
+        await writeState({ ...current, status: "cancelled", phase: "cancelled", message: "Unfollow detenido. Resultados conservados.", unfollow: { ...(current.unfollow || {}), running: false, updatedAt: now() } });
+      }
       return;
     }
     const job = await readUnfollowJob(storeId);
@@ -1684,7 +1590,9 @@ async function processUnfollowJobStep(storeId = getActiveStoreId()) {
     } catch (err) {
       if (err instanceof CancelledError) throw err;
       failed += 1;
-      await patchUnfollowUser(user, { unfollowStatus: "error", unfollowError: err?.message || "No se pudo dejar de seguir." }, "No se pudo con " + username + ". Continua con pausa.");
+      await patchUnfollowUser(user, { unfollowStatus: "error", unfollowError: err?.message || "No se pudo dejar de seguir." }, "No se pudo con " + username + ". Continúa tras una pausa.");
+      // Ante un límite o verificación no se programa el siguiente paso.
+      if (err?.guard) throw err;
     }
 
     const nextJob = { ...job, index: job.index + 1, done, failed };
@@ -1710,6 +1618,7 @@ async function processUnfollowJobStep(storeId = getActiveStoreId()) {
       status: "error",
       phase: "error",
       error: err?.message || "No se pudo ejecutar unfollow.",
+      errorCode: errorCode(err),
       message: err?.message || "No se pudo ejecutar unfollow.",
       unfollow: { ...(previous.unfollow || {}), running: false, updatedAt: now() },
     });
@@ -1725,23 +1634,25 @@ async function runUnfollowJob(run, options = {}) {
   try {
     const safetyLock = await readSafetyLock(storeId);
     if (safetyLock) {
-      throw new Error("Automatico bloqueado por seguridad hasta " + new Date(safetyLock.until).toLocaleString() + ".");
+      throw fail("locked", "Automático bloqueado por seguridad hasta " + new Date(safetyLock.until).toLocaleString() + ".");
     }
     const initial = await readState();
     const confirmed = Array.isArray(initial.result?.notFollowingBack) ? initial.result.notFollowingBack : [];
     const targetKey = userKey(options.target);
-    const pool = targetKey ? confirmed.filter((user) => userKey(user) === targetKey) : confirmed;
+    const kept = new Set((await chrome.storage.local.get(KEEP_KEY))[KEEP_KEY] || []);
+    const pool = targetKey
+      ? confirmed.filter((user) => userKey(user) === targetKey)
+      : confirmed.filter((user) => !kept.has(String(user.username || "").toLowerCase()));
     const candidates = pool.filter((user) => user?.id && !user.unfollowedAt && user.unfollowStatus !== "done");
-    if (!candidates.length) throw new Error("No hay usuarios pendientes para dejar de seguir.");
+    if (!candidates.length) throw fail("nothing", "No hay usuarios pendientes para dejar de seguir.");
 
     const log = await readUnfollowLog();
     const quota = getUnfollowQuota(log);
     const requestedLimit = Math.floor(Number(options.limit || 0));
-    const wantsCustomLimit = Number.isFinite(requestedLimit) && requestedLimit > 0;
-    const targetLimit = wantsCustomLimit ? requestedLimit : quota.remainingWindow;
-    const allowedByRisk = options.overrideRisk ? targetLimit : Math.min(targetLimit, quota.remainingWindow);
-    const allowed = Math.min(candidates.length, allowedByRisk);
-    if (allowed <= 0) throw new Error("Limite alcanzado. Usados: " + quota.windowCount + "/" + quota.windowLimit + " en 3 horas.");
+    const wanted = Number.isFinite(requestedLimit) && requestedLimit > 0 ? requestedLimit : UNFOLLOW_RECOMMENDED_LIMIT;
+    // La cuota de 24 horas se aplica siempre, también al repetir el modo automático.
+    const allowed = Math.min(candidates.length, wanted, quota.remainingWindow);
+    if (allowed <= 0) throw fail("quota", "Límite alcanzado. Usados: " + quota.windowCount + "/" + quota.windowLimit + " en 24 horas.");
 
     const job = {
       storeId,
@@ -1750,16 +1661,17 @@ async function runUnfollowJob(run, options = {}) {
       index: 0,
       done: 0,
       failed: 0,
-      overrideRisk: Boolean(options.overrideRisk),
       createdAt: now(),
     };
     await writeUnfollowJob(job, storeId);
     await writeState({
       ...initial,
+      error: null,
+      errorCode: null,
       status: "unfollowing",
       phase: "unfollowing",
-      message: options.overrideRisk && allowed > quota.remainingWindow ? "Unfollow iniciado con cantidad personalizada: 0/" + allowed + "." : "Dejando de seguir con limites: 0/" + allowed + ".",
-      unfollow: { running: true, total: allowed, done: 0, failed: 0, quota, requestedLimit: allowed, overrideRisk: Boolean(options.overrideRisk) },
+      message: "Dejando de seguir con límites: 0/" + allowed + ".",
+      unfollow: { running: true, total: allowed, done: 0, failed: 0, quota, requestedLimit: allowed },
     });
     await processUnfollowJobStep(storeId);
   } catch (err) {
@@ -1769,6 +1681,7 @@ async function runUnfollowJob(run, options = {}) {
       status: "error",
       phase: "error",
       error: err?.message || "No se pudo ejecutar unfollow.",
+      errorCode: errorCode(err),
       message: err?.message || "No se pudo ejecutar unfollow.",
       unfollow: { ...(previous.unfollow || {}), running: false, updatedAt: now() },
     });
@@ -1808,10 +1721,10 @@ async function hydrateResultProfilePhotosForExport(state, run) {
   return nextState;
 }
 
-async function exportCurrentResult(format = "txt") {
+async function exportCurrentResult(format = "txt", lang = "es") {
   let state = await readState();
   if (!hasExportableResult(state.result)) {
-    throw new Error("No hay confirmados para exportar todavía.");
+    throw fail("nothing", "No hay confirmados para exportar todavía.");
   }
   if (format === "html") {
     const run = createRun("export_html");
@@ -1820,11 +1733,8 @@ async function exportCurrentResult(format = "txt") {
 
   const date = new Date().toISOString().slice(0, 10);
   const username = sanitizeFilePart(state.account?.username || state.account?.id || "cuenta");
-  const isHtml = format === "html";
-  const content = isHtml ? buildHtml(state) : buildTxt(state);
-  const mime = isHtml ? "text/html" : "text/plain";
-  const ext = isHtml ? "html" : "txt";
-  const filename = `ig_no_me_siguen_confirmados_${username}_${date}.${ext}`;
+  const { content, mime } = await buildReport(state, format, lang);
+  const filename = `ig_no_me_siguen_${username}_${date}.${format}`;
   const dataUrl = `data:${mime};charset=utf-8,${encodeURIComponent(content)}`;
 
   let downloadId;
@@ -1836,8 +1746,8 @@ async function exportCurrentResult(format = "txt") {
   }
 
   await chrome.storage.session.set({ [PENDING_EXPORT_KEY]: { downloadId, createdAt: now(), format } });
-  await patchState({ message: isHtml ? "HTML generado. Resultado disponible." : "TXT generado. Resultado disponible." });
-  notify(isHtml ? "HTML exportado" : "TXT exportado", "El análisis y los resultados siguen disponibles.");
+  await patchState({ message: `${format.toUpperCase()} generado. Resultado disponible.` });
+  notify(`${format.toUpperCase()} exportado`, "El análisis y los resultados siguen disponibles.");
   return { downloadId, filename, format };
 }
 
@@ -1861,8 +1771,108 @@ chrome.alarms?.onAlarm.addListener((alarm) => {
   processUnfollowJobStep(storeId).catch(() => {});
 });
 
+/* ---------- Fotos de perfil ---------- */
+
+// Solo se aceptan imágenes servidas por los dominios de Instagram.
+function safePhotoUrl(value) {
+  try {
+    const url = new URL(normalizeImageUrl(value));
+    return url.protocol === "https:" && /(^|\.)(cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname) ? url.href : "";
+  } catch (_) { return ""; }
+}
+
+// Elige la versión más grande que haya devuelto Instagram.
+function largestPhoto(user) {
+  const versions = [user?.hd_profile_pic_url_info, ...(Array.isArray(user?.hd_profile_pic_versions) ? user.hd_profile_pic_versions : [])]
+    .filter((version) => version?.url)
+    .sort((a, b) => Number(b.width || 0) - Number(a.width || 0));
+  return [versions[0]?.url, user?.profile_pic_url_hd, user?.profile_pic_url].map(safePhotoUrl).find(Boolean) || "";
+}
+
+async function assertPhotosAllowed() {
+  const lock = await readSafetyLock();
+  if (lock && lock.guard !== "manual") throw fail("locked", lock.reason);
+  if (activeRun) throw fail("busy", "Hay una tarea en curso.");
+}
+
+// Las consultas van de una en una y espaciadas, aunque se abran muchas cuentas seguidas.
+let photoQueue = Promise.resolve();
+let lastPhotoAt = 0;
+
+function getHdPhoto(id, username) {
+  const task = photoQueue.then(async () => {
+    const key = username.toLowerCase();
+    const cache = (await chrome.storage.session.get(PHOTO_KEY))[PHOTO_KEY] || {};
+    if (cache[key]) return cache[key];
+    await assertPhotosAllowed();
+    const run = createRun("photo");
+    const wait = lastPhotoAt + randomMs(...PHOTO_GAP) - now();
+    if (wait > 0) await sleep(wait, run);
+    const headers = await getAuthHeaders();
+    let photo = "";
+    try {
+      if (!id) {
+        const profile = await fetchWebProfileInfoStatus(username, headers, run);
+        photo = largestPhoto(profile);
+        id = String(profile?.id || profile?.pk || "");
+      }
+      if (/^\d+$/.test(id)) {
+        try {
+          const data = await fetchJsonWithRetry(`${BASE}/api/v1/users/${id}/info/`, headers, run, 0);
+          photo = largestPhoto(data?.user) || photo;
+        } catch (err) {
+          // Si ya hay una foto válida, un fallo normal no la descarta; un aviso de Instagram sí detiene todo.
+          if (err?.guard || !photo) throw err;
+        }
+      }
+    } finally { lastPhotoAt = now(); }
+    if (!photo) throw fail("no_photo", "Instagram no devolvió una foto para esta cuenta.");
+    const latest = (await chrome.storage.session.get(PHOTO_KEY))[PHOTO_KEY] || {};
+    await chrome.storage.session.set({ [PHOTO_KEY]: { ...latest, [key]: photo } });
+    return photo;
+  });
+  photoQueue = task.catch(() => {});
+  return task;
+}
+
+// Miniaturas en bloque: cada consulta de la lista de seguidos trae las de unas 50 cuentas.
+async function loadFollowingPhotos() {
+  await assertPhotosAllowed();
+  const run = createRun("photos");
+  activeRun = run;
+  let sent = 0;
+  try {
+    const headers = await getAuthHeaders();
+    const list = await fetchAllRelations(await getOwnUserId(), "following", headers, run, async ({ users }) => {
+      const photos = users.slice(sent).map((user) => [user.username.toLowerCase(), user.id, safePhotoUrl(user.profilePic)]);
+      sent = users.length;
+      safeSendMessage({ type: "PHOTOS", photos });
+    });
+    return list.length;
+  } finally {
+    if (activeRun === run) activeRun = null;
+  }
+}
+
 function handleRuntimeMessage(msg, sender, sendResponse) {
   if (!msg || !msg.type) return false;
+
+  if (msg.type === "GET_PHOTO" || msg.type === "LOAD_PHOTOS") {
+    const username = String(msg.username || "");
+    const valid = msg.type === "LOAD_PHOTOS" || /^[a-zA-Z0-9._]{1,30}$/.test(username);
+    const task = !valid ? Promise.reject(fail("no_photo", "Usuario no válido."))
+      : msg.type === "LOAD_PHOTOS" ? loadFollowingPhotos().then((count) => ({ count }))
+      : getHdPhoto(String(msg.id || ""), username).then((photo) => ({ photo }));
+    task.then((data) => sendResponse({ ok: true, ...data }))
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: err instanceof CancelledError ? "cancelled" : errorCode(err) }));
+    return true;
+  }
+
+  if (msg.type === "STOP_PHOTOS") {
+    if (activeRun?.kind === "photos") stopActiveRun();
+    sendResponse({ ok: true });
+    return false;
+  }
 
   if (msg.type === "GET_STATE") {
     readState()
@@ -1876,21 +1886,35 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         return stateWithSafety(state);
       })
       .then((state) => sendResponse({ ok: true, state }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
   if (msg.type === "CLEAR_SAFETY_LOCK") {
-    clearSafetyLock().then(() => patchState({ status: "idle", phase: "idle", error: null, message: "Pausa eliminada. Puedes volver a analizar." }))
+    Promise.all([clearSafetyLock(), readState()])
+      // Quitar la pausa conserva los resultados que ya se habían confirmado.
+      .then(([, state]) => patchState({ status: hasExportableResult(state.result) ? "cancelled" : "idle", phase: "idle", error: null, errorCode: null, safety: { locked: false }, message: "Pausa eliminada. Puedes volver a analizar." }))
       .then(() => sendResponse({ ok: true }))
-      .catch(err => sendResponse({ ok: false, error: err.message }));
+      .catch(err => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
+    return true;
+  }
+
+  if (msg.type === "DISMISS_ERROR") {
+    readState()
+      .then((state) => {
+        const complete = Number(state.counts?.checked || 0) >= Number(state.counts?.following || Infinity);
+        const status = !hasExportableResult(state.result) ? "idle" : complete ? "done" : "cancelled";
+        return patchState({ status, phase: "idle", error: null, errorCode: null });
+      })
+      .then(() => sendResponse({ ok: true }))
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
   if (msg.type === "SAFETY_PAUSE") {
     writeSafetyLock("Pausa manual de seguridad activada por el usuario.", "manual")
       .then((lock) => sendResponse({ ok: true, lock }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
@@ -1934,7 +1958,7 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
         runAnalysisJob(run, { resume: true });
         sendResponse({ ok: true, started: true, resumed: true });
       })
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
@@ -1956,7 +1980,7 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
           });
         })
         .then(() => sendResponse({ ok: true, stopped: false }))
-        .catch((err) => sendResponse({ ok: false, error: err.message }));
+        .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
       return true;
     }
     sendResponse({ ok: true, stopped: true });
@@ -1970,40 +1994,23 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
     }
     const run = createRun("unfollow");
     activeRun = run;
-    runUnfollowJob(run, { limit: msg.limit, target: msg.target, overrideRisk: Boolean(msg.overrideRisk) });
+    runUnfollowJob(run, { limit: msg.limit, target: msg.target });
     sendResponse({ ok: true, started: true });
     return false;
   }
 
-  if (msg.type === "MARK_MANUAL_REVIEWED") {
-    readState()
-      .then((state) => {
-        const target = { id: msg.id, username: msg.username };
-        return writeState(updateConfirmedUser(state, target, { manualReviewedAt: now(), manualReviewed: true }));
-      })
-      .then(() => sendResponse({ ok: true }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
-    return true;
-  }
-
   if (msg.type === "EXPORT") {
-    exportCurrentResult("txt")
+    const format = ["html", "csv", "txt"].includes(msg.format) ? msg.format : "txt";
+    exportCurrentResult(format, msg.lang)
       .then((data) => sendResponse({ ok: true, ...data }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
-    return true;
-  }
-
-  if (msg.type === "EXPORT_HTML") {
-    exportCurrentResult("html")
-      .then((data) => sendResponse({ ok: true, ...data }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
   if (msg.type === "CLEAR_STATE") {
     clearTempState("manual")
       .then(() => sendResponse({ ok: true }))
-      .catch((err) => sendResponse({ ok: false, error: err.message }));
+      .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
     return true;
   }
 
@@ -2012,6 +2019,6 @@ function handleRuntimeMessage(msg, sender, sendResponse) {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   withMessageContext(msg, sender, () => handleRuntimeMessage(msg, sender, sendResponse))
-    .catch((err) => sendResponse({ ok: false, error: err.message }));
+    .catch((err) => sendResponse({ ok: false, error: err.message, code: errorCode(err) }));
   return true;
 });
