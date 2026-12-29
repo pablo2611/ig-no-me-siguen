@@ -4,7 +4,7 @@
 
 ## Arquitectura
 
-`popup.html` y `popup.js` ofrecen la interfaz. `background.js` ejecuta el proceso en segundo plano, consulta Instagram en el modo en vivo, guarda el progreso disponible en almacenamiento de sesión y administra pausas y exportaciones. `local.html`, `local.js` y `local-core.js` comparan los JSON seleccionados en el navegador. El informe HTML puede contener nombres de usuario y enlaces: guárdalo como información privada.
+`popup.html` y `popup.js` ofrecen la interfaz. `background.js` ejecuta el proceso en segundo plano, consulta Instagram en el modo en vivo, guarda el progreso disponible en almacenamiento de sesión y administra pausas y exportaciones. `local.html`, `local.js`, `local-core.js` y `zip.js` leen el ZIP o los JSON y los comparan en el navegador. `report.js` genera los informes; `i18n.js` y `theme.css` reúnen textos y estilos comunes. El informe HTML puede contener nombres de usuario y enlaces: guárdalo como información privada.
 
 En vivo, la extensión lee la lista de cuentas seguidas e intenta determinar la reciprocidad; solo muestra como confirmados los casos para los que recibió un dato interpretado como negativo. Una cuenta sin dato queda sin resolver. Si la respuesta cambia o los datos están incompletos, los resultados pueden no representar toda la cuenta.
 
@@ -13,7 +13,7 @@ En vivo, la extensión lee la lista de cuentas seguidas e intenta determinar la 
 | Permiso | Uso declarado en el código |
 |---|---|
 | `cookies` | Identificar la sesión activa y preparar solicitudes a Instagram. |
-| `storage` | Guardar estado, progreso, ajustes y pausas en el navegador. |
+| `storage` | Guardar estado, progreso, ajustes, pausas, cuentas conservadas y, si lo pides, un análisis para comparar. |
 | `downloads` | Guardar informes. |
 | `notifications` | Avisar sobre el proceso. |
 | `tabs` | Abrir perfiles y obtener el contexto de la pestaña. |
@@ -27,7 +27,7 @@ En vivo, la extensión lee la lista de cuentas seguidas e intenta determinar la 
 - **Lista incompleta o sin dato:** puede haber respuestas parciales o cambios en las interfaces. No interpretes los casos sin resolver como confirmados.
 - **El navegador interrumpió el análisis:** abre el popup y usa Continuar si hay un punto guardado; de lo contrario, empieza de nuevo.
 - **Falla el service worker:** recarga la extensión y revisa la sección de errores. Una comprobación de sintaxis no demuestra que una sesión real funcione.
-- **Faltan fotos:** la exportación local puede no incluirlas; las URL de fotos en vivo también pueden caducar.
-- **JSON inválido:** selecciona los archivos de seguidores y seguidos correctos y todas sus partes. No compartas el archivo para reportar el fallo.
+- **Faltan fotos:** la exportación no las incluye. Pulsa **Mostrar fotos de perfil** para leerlas con tu sesión; solo cubre las cuentas que sigues. Al abrir una foto se pide la versión HD de esa cuenta, de una en una. Las direcciones de las fotos caducan: si dejan de verse, repite el análisis.
+- **El ZIP no se reconoce:** pide la exportación en formato JSON, no HTML, y sube el archivo completo. No compartas el archivo para reportar el fallo.
 
-El canal de soporte incluido es un marcador de posición. El modo en vivo y el unfollow automático pueden estar sujetos a las políticas de Instagram y no garantizan protección contra restricciones.
+«Reportar un problema» abre una issue pública de GitHub sin datos de tu cuenta. El modo en vivo y el unfollow automático pueden estar sujetos a las políticas de Instagram y no garantizan protección contra restricciones.

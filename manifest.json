@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "IG - Quién no me sigue",
-  "version": "2.9.4",
-  "description": "Analiza tu cuenta local con modo seguro: datos minimos, pausas largas, limites bajos y bloqueo automatico ante senales de riesgo.",
+  "name": "IG · No me siguen",
+  "version": "3.0.0",
+  "description": "Descubre quién no te sigue de vuelta en Instagram. Analiza tu exportación en tu equipo o la cuenta abierta en el navegador.",
   "permissions": [
     "cookies",
     "storage",
@@ -19,16 +19,24 @@
   ],
   "action": {
     "default_popup": "popup.html",
-    "default_title": "IG - Quién no me sigue"
+    "default_title": "IG · No me siguen",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
   },
   "background": {
     "service_worker": "background.js"
   },
   "icons": {
-    "128": "icon128.png"
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: https:; connect-src https://www.instagram.com https://*.cdninstagram.com https://*.fbcdn.net https://*.xx.fbcdn.net;"
+    "extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: blob: https:; connect-src https://www.instagram.com https://*.cdninstagram.com https://*.fbcdn.net https://*.xx.fbcdn.net;"
   },
-  "incognito": "split"
+  "incognito": "split",
+  "minimum_chrome_version": "117"
 }
